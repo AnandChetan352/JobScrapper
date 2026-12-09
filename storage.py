@@ -26,20 +26,56 @@ def init_db(db_path: str = DB_PATH) -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS user_applications (
+                user_id TEXT NOT NULL,
+                job_id TEXT NOT NULL,
+                app_status TEXT DEFAULT 'New',
+                notes TEXT DEFAULT '',
+                updated_at_utc TEXT,
+                PRIMARY KEY (user_id, job_id)
+            )
+            """
+        )
         conn.commit()
 
 
-def sync_jobs_with_db(df: pd.DataFrame, db_path: str = DB_PATH) -> pd.DataFrame:
-    """Upserts scraped jobs into SQLite and attaches is_new, app_status, and notes columns."""
+def _now_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def sync_jobs_with_db(df: pd.DataFrame, user_id: str | None = None, db_path: str = DB_PATH) -> pd.DataFrame:
+    """Upserts scraped jobs into the global registry and attaches per-user
+    is_new / app_status / notes columns.
+
+    - job_tracker is shared across all users: it tracks when a job was first
+      and last seen (a property of the job, not the user).
+    - user_applications holds each signed-in user's pipeline status and notes.
+      Anonymous users (user_id=None) get default statuses and no rows are
+      written to user_applications.
+    """
     if df.empty:
         return df
 
     init_db(db_path)
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    now = _now_utc()
 
     with sqlite3.connect(db_path) as conn:
-        existing = pd.read_sql_query("SELECT job_id, app_status, notes, first_seen_utc FROM job_tracker", conn)
-        existing_map = existing.set_index("job_id").to_dict(orient="index")
+        existing = pd.read_sql_query("SELECT job_id, first_seen_utc FROM job_tracker", conn)
+        seen_ids = set(existing["job_id"].tolist())
+
+        user_status_map: dict[str, dict[str, str]] = {}
+        if user_id:
+            user_rows = pd.read_sql_query(
+                "SELECT job_id, app_status, notes FROM user_applications WHERE user_id = ?",
+                conn,
+                params=(user_id,),
+            )
+            user_status_map = {
+                r["job_id"]: {"app_status": r["app_status"] or "New", "notes": r["notes"] or ""}
+                for _, r in user_rows.iterrows()
+            }
 
         is_new_flags = []
         statuses = []
@@ -47,34 +83,28 @@ def sync_jobs_with_db(df: pd.DataFrame, db_path: str = DB_PATH) -> pd.DataFrame:
 
         for _, row in df.iterrows():
             jid = row["job_id"]
-            if jid in existing_map:
+            est_annual = row["est_annual_inr"] if pd.notna(row["est_annual_inr"]) else None
+
+            if jid in seen_ids:
                 is_new_flags.append(False)
-                statuses.append(existing_map[jid]["app_status"] or "New")
-                notes_list.append(existing_map[jid]["notes"] or "")
                 conn.execute(
                     "UPDATE job_tracker SET last_seen_utc = ?, est_annual_inr = ? WHERE job_id = ?",
-                    (now, row["est_annual_inr"] if pd.notna(row["est_annual_inr"]) else None, jid),
+                    (now, est_annual, jid),
                 )
             else:
                 is_new_flags.append(True)
-                statuses.append("New")
-                notes_list.append("")
                 conn.execute(
                     """
                     INSERT INTO job_tracker (job_id, title, company, source, est_annual_inr, apply_url, first_seen_utc, last_seen_utc)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (
-                        jid,
-                        row["title"],
-                        row["company"],
-                        row["source"],
-                        row["est_annual_inr"] if pd.notna(row["est_annual_inr"]) else None,
-                        row["apply_url"],
-                        now,
-                        now,
-                    ),
+                    (jid, row["title"], row["company"], row["source"], est_annual, row["apply_url"], now, now),
                 )
+
+            saved = user_status_map.get(jid)
+            statuses.append(saved["app_status"] if saved else "New")
+            notes_list.append(saved["notes"] if saved else "")
+
         conn.commit()
 
     out = df.copy()
@@ -84,11 +114,19 @@ def sync_jobs_with_db(df: pd.DataFrame, db_path: str = DB_PATH) -> pd.DataFrame:
     return out
 
 
-def update_job_status(job_id: str, app_status: str, notes: str, db_path: str = DB_PATH) -> None:
+def update_job_status(user_id: str, job_id: str, app_status: str, notes: str, db_path: str = DB_PATH) -> None:
+    """Upsert a user's pipeline status and notes for a job."""
     init_db(db_path)
     with sqlite3.connect(db_path) as conn:
         conn.execute(
-            "UPDATE job_tracker SET app_status = ?, notes = ? WHERE job_id = ?",
-            (app_status, notes, job_id),
+            """
+            INSERT INTO user_applications (user_id, job_id, app_status, notes, updated_at_utc)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, job_id) DO UPDATE SET
+                app_status = excluded.app_status,
+                notes = excluded.notes,
+                updated_at_utc = excluded.updated_at_utc
+            """,
+            (user_id, job_id, app_status, notes, _now_utc()),
         )
         conn.commit()
