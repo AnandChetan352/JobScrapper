@@ -6,6 +6,7 @@ from datetime import datetime
 import pandas as pd
 import streamlit as st
 
+from auth import get_auth_provider
 from connectors import ALL_CONNECTORS, ConnectorHealth, fetch_all_sources
 from enricher import enrich_and_deduplicate
 from fx import FXSnapshot, fetch_fx_to_inr
@@ -16,6 +17,21 @@ st.set_page_config(
     page_icon="🌐",
     layout="wide",
 )
+
+# Auth must be resolved before anything reads user state; st.login() has to
+# run on every rerun so Streamlit can process the OAuth callback.
+auth = get_auth_provider()
+auth.render_login_widget()
+user = auth.get_current_user()
+current_user_id = user.user_id if user else None
+
+# If the signed-in identity changed since the last run, drop cached results
+# so per-user statuses/notes resync for the new identity.
+_prev_uid = st.session_state.get("auth_user_id", "__unset__")
+if _prev_uid != "__unset__" and _prev_uid != current_user_id:
+    st.session_state.pop("jobs_df", None)
+    st.session_state.pop("health_reports", None)
+st.session_state["auth_user_id"] = current_user_id
 
 INDEED_COUNTRIES = [
     "India", "USA", "UK", "Canada", "Germany", "Australia",
@@ -95,6 +111,8 @@ with h_right:
     usd_rate = fx.rates_to_inr.get("USD", 85.0)
     eur_rate = fx.rates_to_inr.get("EUR", 92.0)
     st.caption(f"**Live FX ({fx.provider})**\n\n1 USD = ₹{usd_rate:.2f} | 1 EUR = ₹{eur_rate:.2f}")
+    st.divider()
+    auth.render_user_chip()
 
 # ==========================================
 # SIDEBAR — FULLY GENERIC SEARCH CONTROLS
@@ -183,7 +201,7 @@ if run_btn:
             proxies=active_proxies,
             fx_snapshot=fx,
         )
-        df_synced = sync_jobs_with_db(df_enriched)
+        df_synced = sync_jobs_with_db(df_enriched, user_id=current_user_id)
         st.session_state["jobs_df"] = df_synced
         st.session_state["health_reports"] = health_reports
 
@@ -344,16 +362,19 @@ with tab_inspect:
         if row["skills"]:
             st.markdown(f"**Detected Skills:** `{row['skills']}`")
 
-        with st.form(key=f"tracker_{row['job_id']}"):
-            st_col1, st_col2 = st.columns([1, 3])
-            cur_status_idx = STATUS_OPTIONS.index(row["app_status"]) if row["app_status"] in STATUS_OPTIONS else 0
-            new_status = st_col1.selectbox("Pipeline Status", STATUS_OPTIONS, index=cur_status_idx)
-            new_notes = st_col2.text_input("Personal Notes", value=row["notes"])
-            if st.form_submit_button("Save Status to SQLite"):
-                update_job_status(row["job_id"], new_status, new_notes)
-                st.session_state["jobs_df"].loc[st.session_state["jobs_df"]["job_id"] == row["job_id"], ["app_status", "notes"]] = [new_status, new_notes]
-                st.success("Saved!")
-                st.rerun()
+        if user is None:
+            st.info("🔒 Sign in to track applications — pipeline status and notes are saved to your account.")
+        else:
+            with st.form(key=f"tracker_{row['job_id']}"):
+                st_col1, st_col2 = st.columns([1, 3])
+                cur_status_idx = STATUS_OPTIONS.index(row["app_status"]) if row["app_status"] in STATUS_OPTIONS else 0
+                new_status = st_col1.selectbox("Pipeline Status", STATUS_OPTIONS, index=cur_status_idx)
+                new_notes = st_col2.text_input("Personal Notes", value=row["notes"])
+                if st.form_submit_button("Save Status"):
+                    update_job_status(user.user_id, row["job_id"], new_status, new_notes)
+                    st.session_state["jobs_df"].loc[st.session_state["jobs_df"]["job_id"] == row["job_id"], ["app_status", "notes"]] = [new_status, new_notes]
+                    st.success("Saved!")
+                    st.rerun()
 
         st.divider()
         st.markdown("#### Full Job Description")
